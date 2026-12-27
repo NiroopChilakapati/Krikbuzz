@@ -1,0 +1,29 @@
+# Secrets & local config
+**/application.properties
+.env
+.env.*
+!.env.example
+
+# Local Postman workspace metadata (keep /postman if it has exported collections without tokens)
+# Postman
+.postman/
+postman/
+
+# Spring Boot / Maven
+**/target/
+!.mvn/wrapper/maven-wrapper.jar
+*.log
+
+# Frontend (React / Vite)
+**/node_modules/
+**/dist/
+**/dist-ssr/
+**/.vite/
+*.local
+
+# IDE & OS
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
