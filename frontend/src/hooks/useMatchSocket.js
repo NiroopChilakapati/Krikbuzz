@@ -27,8 +27,18 @@ export function useMatchSocket(
       if (unmounted) return;
       setStatus(attempt === 0 ? "connecting" : "reconnecting");
 
+      const configuredWsUrl = (import.meta.env.VITE_WS_URL || "").replace(
+        /\/+$/,
+        "",
+      );
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-      const url = `${protocol}://${window.location.host}/ws?matchId=${encodeURIComponent(
+      const wsEndpoint = configuredWsUrl
+        ? configuredWsUrl.endsWith("/ws")
+          ? configuredWsUrl
+          : `${configuredWsUrl}/ws`
+        : `${protocol}://${window.location.host}/ws`;
+
+      const url = `${wsEndpoint}?matchId=${encodeURIComponent(
         matchKey,
       )}&since=${lastSeqRef.current}`;
 
