@@ -1,4 +1,3 @@
-
 package com.krikbuzz.service.impl;
 
 import org.springframework.http.HttpStatus;
@@ -18,6 +17,9 @@ import com.krikbuzz.service.BallService;
 
 @Service
 public class BallServiceImpl implements BallService {
+
+    private static final int MAX_WICKETS = 10;
+    private static final int MAX_LEGAL_BALLS = 120;
 
     private final MatchRepository matchRepository;
     private final InningsRepository inningsRepository;
@@ -71,7 +73,9 @@ public class BallServiceImpl implements BallService {
                 .map(ball -> ball.getSeq() + 1)
                 .orElse(1L);
 
-        int legalBallsBefore = innings.getLegalBalls();
+        int currentRuns = innings.getRuns() == null ? 0 : innings.getRuns();
+        int currentWickets = innings.getWickets() == null ? 0 : innings.getWickets();
+        int legalBallsBefore = innings.getLegalBalls() == null ? 0 : innings.getLegalBalls();
 
         Ball ball = new Ball();
         ball.setMatch(match);
@@ -89,14 +93,28 @@ public class BallServiceImpl implements BallService {
         ball.setWicketType(request.wicketType());
         ball.setCommentary(request.commentary());
 
-        innings.setRuns(innings.getRuns() + runsOffBat + extras);
+        int newRuns = currentRuns + runsOffBat + extras;
+        int newWickets = wicket ? currentWickets + 1 : currentWickets;
+        int newLegalBalls = legalDelivery ? legalBallsBefore + 1 : legalBallsBefore;
 
-        if (wicket) {
-            innings.setWickets(innings.getWickets() + 1);
+        innings.setRuns(newRuns);
+        innings.setWickets(newWickets);
+        innings.setLegalBalls(newLegalBalls);
+
+        boolean inningsCompleted = newWickets >= MAX_WICKETS || newLegalBalls >= MAX_LEGAL_BALLS;
+        if (!inningsCompleted && Integer.valueOf(2).equals(inningsNumber)) {
+            inningsCompleted = inningsRepository
+                    .findByMatch_MatchKeyAndInningsNumber(matchKey, 1)
+                    .map(first -> first.getRuns() != null && newRuns > first.getRuns())
+                    .orElse(false);
+        }
+        if (inningsCompleted) {
+            innings.setCompleted(true);
         }
 
-        if (legalDelivery) {
-            innings.setLegalBalls(legalBallsBefore + 1);
+        if (!Integer.valueOf(inningsNumber).equals(match.getCurrentInnings())) {
+            match.setCurrentInnings(inningsNumber);
+            matchRepository.save(match);
         }
 
         inningsRepository.save(innings);

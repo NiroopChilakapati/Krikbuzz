@@ -29,6 +29,10 @@ public interface BallRepository extends JpaRepository<Ball, Long> {
 
     List<Ball> findByMatchIdOrderBySeqAsc(Long matchId);
 
+    List<Ball> findByMatchIdAndInnings_InningsNumberOrderBySeqAsc(
+            Long matchId,
+            Integer inningsNumber);
+
     Optional<Ball> findByMatchIdAndSeq(Long matchId, Long seq);
 
     @Transactional

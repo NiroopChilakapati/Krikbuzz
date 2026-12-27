@@ -16,12 +16,16 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.krikbuzz.dto.BallCreateRequest;
 import com.krikbuzz.dto.BallResponse;
 import com.krikbuzz.dto.SimulatorStatusResponse;
 import com.krikbuzz.entity.Ball;
+import com.krikbuzz.entity.Innings;
+import com.krikbuzz.entity.Match;
 import com.krikbuzz.repository.BallRepository;
 import com.krikbuzz.repository.ChatMessageRepository;
 import com.krikbuzz.repository.InningsRepository;
@@ -40,6 +44,7 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
 
     private static final String DEMO_MATCH_KEY = "demo";
     private static final int MAX_LEGAL_BALLS = 120; // 20 overs per innings
+    private static final long RESTART_DELAY_SECONDS = 30L;
 
     private static final List<String> IND_BATTERS = List.of(
             "Rohit Sharma", "Shubman Gill", "Virat Kohli", "Shreyas Iyer",
@@ -74,9 +79,23 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
         int legalBallsInOver = 0;
         int totalLegalBalls = 0;
 
-        boolean inningsJustEnded = false;
-        int endedInningsNumber = 0;
         boolean matchEnded = false;
+
+        MatchState copy() {
+            MatchState c = new MatchState();
+            c.currentInnings = this.currentInnings;
+            c.innings1Runs = this.innings1Runs;
+            c.innings2Runs = this.innings2Runs;
+            c.target = this.target;
+            c.strikerIdx = this.strikerIdx;
+            c.nonStrikerIdx = this.nonStrikerIdx;
+            c.nextBatterIdx = this.nextBatterIdx;
+            c.bowlerIdx = this.bowlerIdx;
+            c.legalBallsInOver = this.legalBallsInOver;
+            c.totalLegalBalls = this.totalLegalBalls;
+            c.matchEnded = this.matchEnded;
+            return c;
+        }
 
         List<String> currentBatters() {
             return currentInnings == 1 ? IND_BATTERS : AUS_BATTERS;
@@ -104,6 +123,13 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
         }
     }
 
+    private record PlannedDelivery(
+            int inningsNumber,
+            BallCreateRequest request,
+            MatchState nextState,
+            boolean inningsJustEnded,
+            int endedInningsNumber) {}
+
     private final BallService ballService;
     private final MatchWebSocketHandler webSocketHandler;
     private final PredictionService predictionService;
@@ -112,6 +138,7 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
     private final BallRepository ballRepository;
     private final InningsRepository inningsRepository;
     private final ChatMessageRepository chatMessageRepository;
+    private final TransactionTemplate transactionTemplate;
 
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor();
@@ -119,7 +146,13 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
     private final ConcurrentHashMap<String, ScheduledFuture<?>> runningSimulators =
             new ConcurrentHashMap<>();
 
+    private final ConcurrentHashMap<String, ScheduledFuture<?>> pendingRestarts =
+            new ConcurrentHashMap<>();
+
     private final ConcurrentHashMap<String, MatchState> matchStates =
+            new ConcurrentHashMap<>();
+
+    private final ConcurrentHashMap<String, Object> matchLocks =
             new ConcurrentHashMap<>();
 
     public MatchSimulatorServiceImpl(
@@ -130,7 +163,8 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
             MatchRepository matchRepository,
             BallRepository ballRepository,
             InningsRepository inningsRepository,
-            ChatMessageRepository chatMessageRepository) {
+            ChatMessageRepository chatMessageRepository,
+            PlatformTransactionManager transactionManager) {
         this.ballService = ballService;
         this.webSocketHandler = webSocketHandler;
         this.predictionService = predictionService;
@@ -139,6 +173,7 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
         this.ballRepository = ballRepository;
         this.inningsRepository = inningsRepository;
         this.chatMessageRepository = chatMessageRepository;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -152,55 +187,69 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
     }
 
     @Override
-    public synchronized SimulatorStatusResponse start(String matchKey) {
+    public SimulatorStatusResponse start(String matchKey) {
         validateMatchKey(matchKey);
 
-        ScheduledFuture<?> existing = runningSimulators.get(matchKey);
-        if (existing != null && !existing.isDone() && !existing.isCancelled()) {
-            return new SimulatorStatusResponse(matchKey, true, "Simulator is already running");
+        synchronized (getLock(matchKey)) {
+            ScheduledFuture<?> existing = runningSimulators.get(matchKey);
+            if (existing != null && !existing.isDone() && !existing.isCancelled()) {
+                return new SimulatorStatusResponse(matchKey, true, "Simulator is already running");
+            }
+
+            cancelPendingRestart(matchKey);
+
+            MatchState state = matchStates.computeIfAbsent(matchKey, this::rebuildStateFromDb);
+            if (state.matchEnded) {
+                transactionTemplate.executeWithoutResult(status ->
+                        matchRepository.findByMatchKey(matchKey).ifPresent(m -> {
+                            ballRepository.deleteByMatchId(m.getId());
+                            inningsRepository.resetInningsByMatchId(m.getId());
+                            chatMessageRepository.deleteByMatchId(m.getId());
+                            ensureBothInningsExist(m, matchKey);
+                            m.setCurrentInnings(1);
+                            matchRepository.save(m);
+                        }));
+                state = new MatchState();
+                matchStates.put(matchKey, state);
+                logger.info("Previous match ended. Resetting {} (balls, innings, chat) for a fresh simulation.", matchKey);
+            } else {
+                transactionTemplate.executeWithoutResult(status ->
+                        matchRepository.findByMatchKey(matchKey)
+                                .ifPresent(m -> ensureBothInningsExist(m, matchKey)));
+            }
+
+            ScheduledFuture<?> task = scheduler.scheduleAtFixedRate(
+                    () -> generateDelivery(matchKey),
+                    3,
+                    3,
+                    TimeUnit.SECONDS
+            );
+
+            runningSimulators.put(matchKey, task);
+            logger.info("Simulator started for match: {} (Innings {})", matchKey, state.currentInnings);
+
+            return new SimulatorStatusResponse(
+                    matchKey,
+                    true,
+                    "Simulator started. A delivery will be generated every 3 seconds.");
         }
-
-        MatchState state = matchStates.computeIfAbsent(matchKey, this::rebuildStateFromDb);
-        if (state.matchEnded) {
-            matchRepository.findByMatchKey(matchKey).ifPresent(m -> {
-                ballRepository.deleteByMatchId(m.getId());
-                inningsRepository.resetInningsByMatchId(m.getId());
-                chatMessageRepository.deleteByMatchId(m.getId());
-            });
-            state = new MatchState();
-            matchStates.put(matchKey, state);
-            logger.info("Previous match ended. Resetting {} (balls, innings, chat) for a fresh simulation.", matchKey);
-        }
-
-        ScheduledFuture<?> task = scheduler.scheduleAtFixedRate(
-                () -> generateDelivery(matchKey),
-                3,
-                3,
-                TimeUnit.SECONDS
-        );
-
-        runningSimulators.put(matchKey, task);
-        logger.info("Simulator started for match: {} (Innings {})", matchKey, state.currentInnings);
-
-        return new SimulatorStatusResponse(
-                matchKey,
-                true,
-                "Simulator started. A delivery will be generated every 3 seconds.");
     }
 
     @Override
-    public synchronized SimulatorStatusResponse stop(String matchKey) {
+    public SimulatorStatusResponse stop(String matchKey) {
         validateMatchKey(matchKey);
 
-        ScheduledFuture<?> task = runningSimulators.remove(matchKey);
-        if (task == null || task.isDone() || task.isCancelled()) {
-            return new SimulatorStatusResponse(matchKey, false, "Simulator is not running");
+        synchronized (getLock(matchKey)) {
+            boolean cancelledRestart = cancelPendingRestart(matchKey);
+            boolean cancelledRun = cancelRunningTask(matchKey);
+
+            if (!cancelledRun && !cancelledRestart) {
+                return new SimulatorStatusResponse(matchKey, false, "Simulator is not running");
+            }
+
+            logger.info("Simulator stopped for match: {}", matchKey);
+            return new SimulatorStatusResponse(matchKey, false, "Simulator stopped");
         }
-
-        task.cancel(false);
-        logger.info("Simulator stopped for match: {}", matchKey);
-
-        return new SimulatorStatusResponse(matchKey, false, "Simulator stopped");
     }
 
     @Override
@@ -216,92 +265,171 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
                 running ? "Simulator is running" : "Simulator is stopped");
     }
 
-    private MatchState rebuildStateFromDb(String matchKey) {
-        MatchState state = new MatchState();
-        var matchOpt = matchRepository.findByMatchKey(matchKey);
-        if (matchOpt.isEmpty()) {
-            return state;
+    private Object getLock(String matchKey) {
+        return matchLocks.computeIfAbsent(matchKey, k -> new Object());
+    }
+
+    private boolean cancelRunningTask(String matchKey) {
+        ScheduledFuture<?> task = runningSimulators.remove(matchKey);
+        if (task != null && !task.isDone() && !task.isCancelled()) {
+            task.cancel(false);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean cancelPendingRestart(String matchKey) {
+        ScheduledFuture<?> restart = pendingRestarts.remove(matchKey);
+        if (restart != null && !restart.isDone() && !restart.isCancelled()) {
+            restart.cancel(false);
+            return true;
+        }
+        return false;
+    }
+
+    private void scheduleAutoRestart(String matchKey) {
+        ScheduledFuture<?> restartTask = scheduler.schedule(() -> {
+            try {
+                start(matchKey);
+            } catch (Exception e) {
+                logger.error("Failed to auto-restart simulator for match {}", matchKey, e);
+            }
+        }, RESTART_DELAY_SECONDS, TimeUnit.SECONDS);
+
+        ScheduledFuture<?> previous = pendingRestarts.put(matchKey, restartTask);
+        if (previous != null && !previous.isDone() && !previous.isCancelled()) {
+            previous.cancel(false);
+        }
+    }
+
+    private void ensureBothInningsExist(Match match, String matchKey) {
+        if (inningsRepository.findByMatch_IdAndInningsNumber(match.getId(), 1).isEmpty()) {
+            Innings first = new Innings();
+            first.setMatch(match);
+            first.setInningsNumber(1);
+            first.setBattingTeam(match.getTeamA());
+            first.setBowlingTeam(match.getTeamB());
+            first.setCompleted(false);
+            inningsRepository.save(first);
+            logger.info("Created missing Innings 1 row for match {}", matchKey);
         }
 
-        List<Ball> existingBalls =
-                ballRepository.findByMatchIdOrderBySeqAsc(matchOpt.get().getId());
+        if (inningsRepository.findByMatch_IdAndInningsNumber(match.getId(), 2).isEmpty()) {
+            Innings second = new Innings();
+            second.setMatch(match);
+            second.setInningsNumber(2);
+            second.setBattingTeam(match.getTeamB());
+            second.setBowlingTeam(match.getTeamA());
+            second.setCompleted(false);
+            inningsRepository.save(second);
+            logger.info("Created missing Innings 2 row for match {}", matchKey);
+        }
+    }
 
-        for (Ball b : existingBalls) {
-            int ballInnings = AUS_BATTERS.contains(b.getBatter()) ? 2 : 1;
-            if (ballInnings == 2 && state.currentInnings == 1) {
-                state.startSecondInnings();
+    private MatchState rebuildStateFromDb(String matchKey) {
+        MatchState rebuilt = transactionTemplate.execute(status -> {
+            MatchState state = new MatchState();
+            var matchOpt = matchRepository.findByMatchKey(matchKey);
+            if (matchOpt.isEmpty()) {
+                return state;
             }
 
-            int totalRuns = b.getTotalRuns() != null ? b.getTotalRuns() : 0;
-            if (state.currentInnings == 1) {
-                state.innings1Runs += totalRuns;
-            } else {
-                state.innings2Runs += totalRuns;
-            }
+            List<Ball> existingBalls =
+                    ballRepository.findByMatchIdOrderBySeqAsc(matchOpt.get().getId());
 
-            if (Boolean.TRUE.equals(b.getWicket())) {
-                if (state.nextBatterIdx < state.currentBatters().size()) {
-                    state.strikerIdx = state.nextBatterIdx++;
-                } else if (state.currentInnings == 1) {
+            for (Ball b : existingBalls) {
+                int ballInnings = b.getInnings().getInningsNumber();
+                if (ballInnings == 2 && state.currentInnings == 1) {
                     state.startSecondInnings();
-                    continue;
-                } else {
-                    state.matchEnded = true;
                 }
-            } else if (b.getRunsOffBat() != null && b.getRunsOffBat() % 2 == 1) {
-                state.swapStrike();
-            }
 
-            if (Boolean.TRUE.equals(b.getLegalDelivery())) {
-                state.legalBallsInOver++;
-                state.totalLegalBalls++;
-                if (state.totalLegalBalls >= MAX_LEGAL_BALLS) {
-                    if (state.currentInnings == 1) {
+                int totalRuns = b.getTotalRuns() != null ? b.getTotalRuns() : 0;
+                if (state.currentInnings == 1) {
+                    state.innings1Runs += totalRuns;
+                } else {
+                    state.innings2Runs += totalRuns;
+                }
+
+                if (Boolean.TRUE.equals(b.getWicket())) {
+                    if (state.nextBatterIdx < state.currentBatters().size()) {
+                        state.strikerIdx = state.nextBatterIdx++;
+                    } else if (state.currentInnings == 1) {
                         state.startSecondInnings();
+                        continue;
                     } else {
                         state.matchEnded = true;
                     }
-                } else if (state.legalBallsInOver == 6) {
-                    state.legalBallsInOver = 0;
+                } else if (b.getRunsOffBat() != null && b.getRunsOffBat() % 2 == 1) {
                     state.swapStrike();
-                    state.bowlerIdx = (state.bowlerIdx + 1) % state.currentBowlers().size();
+                }
+
+                if (Boolean.TRUE.equals(b.getLegalDelivery())) {
+                    state.legalBallsInOver++;
+                    state.totalLegalBalls++;
+                    if (state.totalLegalBalls >= MAX_LEGAL_BALLS) {
+                        if (state.currentInnings == 1) {
+                            state.startSecondInnings();
+                        } else {
+                            state.matchEnded = true;
+                        }
+                    } else if (state.legalBallsInOver == 6) {
+                        state.legalBallsInOver = 0;
+                        state.swapStrike();
+                        state.bowlerIdx = (state.bowlerIdx + 1) % state.currentBowlers().size();
+                    }
+                }
+
+                if (state.currentInnings == 2 && state.innings2Runs >= state.target) {
+                    state.matchEnded = true;
                 }
             }
+            return state;
+        });
 
-            if (state.currentInnings == 2 && state.innings2Runs >= state.target) {
-                state.matchEnded = true;
-            }
-        }
-        return state;
+        return rebuilt != null ? rebuilt : new MatchState();
     }
 
     private void generateDelivery(String matchKey) {
         try {
-            MatchState state = matchStates.computeIfAbsent(matchKey, this::rebuildStateFromDb);
-            if (state.matchEnded) {
-                stop(matchKey);
-                return;
+            PlannedDelivery plan;
+            BallResponse response;
+            boolean shouldRestart;
+
+            synchronized (getLock(matchKey)) {
+                MatchState current = matchStates.computeIfAbsent(matchKey, this::rebuildStateFromDb);
+                if (current.matchEnded) {
+                    cancelRunningTask(matchKey);
+                    scheduleAutoRestart(matchKey);
+                    return;
+                }
+
+                plan = planDelivery(current);
+                response = ballService.recordBall(
+                        matchKey,
+                        plan.inningsNumber(),
+                        plan.request());
+
+                // Only commit the updated state once persistence succeeds
+                matchStates.put(matchKey, plan.nextState());
+                shouldRestart = plan.inningsJustEnded() && plan.nextState().matchEnded;
+
+                if (shouldRestart) {
+                    cancelRunningTask(matchKey);
+                    scheduleAutoRestart(matchKey);
+                }
             }
-
-            int inningsForThisBall = state.currentInnings;
-            BallCreateRequest request = createRealisticDelivery(state);
-
-            BallResponse response = ballService.recordBall(
-                    matchKey,
-                    inningsForThisBall,
-                    request);
 
             logger.info(
                     "Simulated ball generated. Match: {}, Innings: {}, Seq: {}, Runs: {}",
                     matchKey,
-                    inningsForThisBall,
+                    plan.inningsNumber(),
                     response.seq(),
                     response.totalRuns());
 
             try {
                 predictionService.scoreOverIfCompleted(
                         matchKey,
-                        inningsForThisBall,
+                        plan.inningsNumber(),
                         response.overNumber());
             } catch (Exception exception) {
                 logger.error("Prediction scoring failed", exception);
@@ -319,16 +447,15 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
                 logger.error("Async AI commentary failed", exception);
             }
 
-            if (state.inningsJustEnded) {
+            if (plan.inningsJustEnded()) {
                 try {
-                    aiMatchService.generateInningsSummaryAsync(matchKey, state.endedInningsNumber);
+                    aiMatchService.generateInningsSummaryAsync(matchKey, plan.endedInningsNumber());
                 } catch (Exception exception) {
                     logger.error("AI innings summary failed", exception);
                 }
-                if (state.matchEnded) {
-                    logger.info("Full match completed for {}. Restarting a fresh match in 30 seconds...", matchKey);
-                    stop(matchKey);
-                    scheduler.schedule(() -> start(matchKey), 30, TimeUnit.SECONDS);
+                if (shouldRestart) {
+                    logger.info("Full match completed for {}. Restarting a fresh match in {} seconds...",
+                            matchKey, RESTART_DELAY_SECONDS);
                 }
             }
 
@@ -337,16 +464,16 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
         }
     }
 
-    private BallCreateRequest createRealisticDelivery(MatchState state) {
+    private PlannedDelivery planDelivery(MatchState current) {
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        state.inningsJustEnded = false;
-        state.endedInningsNumber = 0;
+        MatchState next = current.copy();
+        int inningsForThisBall = next.currentInnings;
 
-        List<String> batters = state.currentBatters();
-        List<String> bowlers = state.currentBowlers();
+        List<String> batters = next.currentBatters();
+        List<String> bowlers = next.currentBowlers();
 
-        String batter = batters.get(state.strikerIdx);
-        String bowler = bowlers.get(state.bowlerIdx);
+        String batter = batters.get(next.strikerIdx);
+        String bowler = bowlers.get(next.bowlerIdx);
 
         boolean legalDelivery = random.nextInt(10) != 0;
         boolean wicket = legalDelivery && random.nextInt(20) == 0;
@@ -368,10 +495,10 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
         }
 
         int totalRuns = runsOffBat + extras;
-        if (state.currentInnings == 1) {
-            state.innings1Runs += totalRuns;
+        if (next.currentInnings == 1) {
+            next.innings1Runs += totalRuns;
         } else {
-            state.innings2Runs += totalRuns;
+            next.innings2Runs += totalRuns;
         }
 
         String commentary = wicket
@@ -380,41 +507,43 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
 
         boolean allOut = false;
         if (wicket) {
-            if (state.nextBatterIdx < batters.size()) {
-                state.strikerIdx = state.nextBatterIdx++;
+            if (next.nextBatterIdx < batters.size()) {
+                next.strikerIdx = next.nextBatterIdx++;
             } else {
                 allOut = true;
             }
         } else if (runsOffBat % 2 == 1) {
-            state.swapStrike();
+            next.swapStrike();
         }
 
         boolean oversDone = false;
         if (legalDelivery) {
-            state.legalBallsInOver++;
-            state.totalLegalBalls++;
-            if (state.totalLegalBalls >= MAX_LEGAL_BALLS) {
+            next.legalBallsInOver++;
+            next.totalLegalBalls++;
+            if (next.totalLegalBalls >= MAX_LEGAL_BALLS) {
                 oversDone = true;
-            } else if (state.legalBallsInOver == 6) {
-                state.legalBallsInOver = 0;
-                state.swapStrike();
-                state.bowlerIdx = (state.bowlerIdx + 1) % bowlers.size();
+            } else if (next.legalBallsInOver == 6) {
+                next.legalBallsInOver = 0;
+                next.swapStrike();
+                next.bowlerIdx = (next.bowlerIdx + 1) % bowlers.size();
             }
         }
 
-        boolean targetChased = state.currentInnings == 2 && state.innings2Runs >= state.target;
+        boolean targetChased = next.currentInnings == 2 && next.innings2Runs >= next.target;
+        boolean inningsJustEnded = false;
+        int endedInningsNumber = 0;
 
         if (allOut || oversDone || targetChased) {
-            state.inningsJustEnded = true;
-            state.endedInningsNumber = state.currentInnings;
-            if (state.currentInnings == 1) {
-                state.startSecondInnings();
+            inningsJustEnded = true;
+            endedInningsNumber = next.currentInnings;
+            if (next.currentInnings == 1) {
+                next.startSecondInnings();
             } else {
-                state.matchEnded = true;
+                next.matchEnded = true;
             }
         }
 
-        return new BallCreateRequest(
+        BallCreateRequest request = new BallCreateRequest(
                 batter,
                 bowler,
                 runsOffBat,
@@ -424,6 +553,8 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
                 wicketType,
                 commentary
         );
+
+        return new PlannedDelivery(inningsForThisBall, request, next, inningsJustEnded, endedInningsNumber);
     }
 
     private void validateMatchKey(String matchKey) {
@@ -440,6 +571,12 @@ public class MatchSimulatorServiceImpl implements MatchSimulatorService {
             task.cancel(false);
         }
         runningSimulators.clear();
+
+        for (ScheduledFuture<?> restart : pendingRestarts.values()) {
+            restart.cancel(false);
+        }
+        pendingRestarts.clear();
+
         scheduler.shutdownNow();
         logger.info("Match simulator scheduler shut down");
     }

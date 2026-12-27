@@ -1,4 +1,3 @@
-
 package com.krikbuzz.config;
 
 import org.springframework.boot.CommandLineRunner;
@@ -30,20 +29,40 @@ public class DemoMatchInitializer implements CommandLineRunner {
     public void run(String... args) {
 
         Match match = matchRepository.findByMatchKey("demo")
-                .orElseGet(() -> createDemoMatch());
+                .orElseGet(this::createDemoMatch);
 
-        if (inningsRepository
-                .findByMatch_MatchKeyAndInningsNumber("demo", 1)
-                .isEmpty()) {
+        Innings firstInnings = ensureInnings(
+                match, 1, match.getTeamA(), match.getTeamB());
 
-            Innings innings = new Innings();
-            innings.setMatch(match);
-            innings.setInningsNumber(1);
-            innings.setBattingTeam(match.getTeamA());
-            innings.setBowlingTeam(match.getTeamB());
-
-            inningsRepository.save(innings);
+        // Mark an already-finished Innings 1 row as completed on boot
+        int firstWickets = firstInnings.getWickets() == null ? 0 : firstInnings.getWickets();
+        int firstLegalBalls = firstInnings.getLegalBalls() == null ? 0 : firstInnings.getLegalBalls();
+        if (!Boolean.TRUE.equals(firstInnings.getCompleted())
+                && (firstWickets >= 10 || firstLegalBalls >= 120)) {
+            firstInnings.setCompleted(true);
+            inningsRepository.save(firstInnings);
         }
+
+        ensureInnings(match, 2, match.getTeamB(), match.getTeamA());
+    }
+
+    private Innings ensureInnings(
+            Match match,
+            int inningsNumber,
+            String battingTeam,
+            String bowlingTeam) {
+
+        return inningsRepository
+                .findByMatch_MatchKeyAndInningsNumber("demo", inningsNumber)
+                .orElseGet(() -> {
+                    Innings innings = new Innings();
+                    innings.setMatch(match);
+                    innings.setInningsNumber(inningsNumber);
+                    innings.setBattingTeam(battingTeam);
+                    innings.setBowlingTeam(bowlingTeam);
+                    innings.setCompleted(false);
+                    return inningsRepository.save(innings);
+                });
     }
 
     private Match createDemoMatch() {
